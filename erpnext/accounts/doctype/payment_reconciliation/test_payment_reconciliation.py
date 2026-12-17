@@ -3253,6 +3253,227 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 		self.assertEqual(pr.invoice_limit, 15)
 		self.assertEqual(pr.payment_limit, 25)
 
+	def allocate_as_client(self, pr, invoice, payment):
+		"""Allocate `payment` to `invoice` and return the document as the browser posts it back."""
+		pr.get_unreconciled_entries()
+		invoices = [x.as_dict() for x in pr.invoices if x.invoice_number == invoice.name]
+		payments = [x.as_dict() for x in pr.payments if x.reference_name == payment.name]
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+		return frappe.get_doc(frappe.parse_json(pr.as_json()))
+
+	def test_reconcile_rejects_allocation_after_invoice_balance_changes(self):
+		def payment_entry():
+			return self.create_payment_entry(amount=600).save().submit()
+
+		def journal_entry():
+			journal = self.create_journal_entry(self.cash, self.debit_to, 600)
+			journal.accounts[1].party_type = "Customer"
+			journal.accounts[1].party = self.customer
+			return journal.save().submit()
+
+		def credit_note():
+			note = self.create_sales_invoice(qty=-1, rate=600, do_not_save=True, do_not_submit=True)
+			note.is_return = 1
+			return note.save().submit()
+
+		for make_payment in (payment_entry, journal_entry, credit_note):
+			with self.subTest(payment=make_payment.__name__):
+				invoice = self.create_sales_invoice(rate=600)
+				stale_pr = self.allocate_as_client(
+					self.create_payment_reconciliation(), invoice, make_payment()
+				)
+				self.assertEqual([x.allocated_amount for x in stale_pr.allocation], [600])
+
+				# Someone else collects part of the invoice while the tool is still open.
+				other_payment = get_payment_entry(invoice.doctype, invoice.name)
+				other_payment.paid_amount = other_payment.received_amount = 200
+				other_payment.references[0].allocated_amount = 200
+				other_payment.save().submit()
+
+				with self.assertRaisesRegex(frappe.ValidationError, "invoice outstanding amount 400"):
+					stale_pr.reconcile()
+				self.assertEqual(invoice.reload().outstanding_amount, 400)
+
+	def reconcile_credit_note(self):
+		"""Reconcile a credit note and return it with its invoice and the journal linking them."""
+		invoice = self.create_sales_invoice(rate=100)
+		credit_note = self.create_sales_invoice(qty=-1, rate=100, do_not_save=True, do_not_submit=True)
+		credit_note.is_return = 1
+		credit_note.save().submit()
+		self.allocate_as_client(self.create_payment_reconciliation(), invoice, credit_note).reconcile()
+		self.assertEqual(invoice.reload().outstanding_amount, 0)
+		journal = frappe.db.get_value(
+			"Journal Entry Account", {"reference_name": credit_note.name, "docstatus": 1}, "parent"
+		)
+		return invoice, credit_note, frappe.get_doc("Journal Entry", journal)
+
+	def unreconcile(self, voucher, *references):
+		unreconcile = frappe.new_doc("Unreconcile Payment")
+		unreconcile.update(
+			{"company": self.company, "voucher_type": voucher.doctype, "voucher_no": voucher.name}
+		)
+		unreconcile.add_references()
+		unreconcile.allocations = [
+			x for x in unreconcile.allocations if x.reference_name in [ref.name for ref in references]
+		]
+		self.assertEqual(len(unreconcile.allocations), len(references))
+		unreconcile.save().submit()
+
+	def test_unreconciled_credit_note_is_the_only_payment_left(self):
+		invoice, credit_note, journal = self.reconcile_credit_note()
+		other_invoice = self.create_sales_invoice(rate=100)
+
+		self.unreconcile(journal, invoice, credit_note)
+		self.assertEqual(journal.reload().docstatus, 2)
+		self.assertEqual(invoice.reload().outstanding_amount, 100)
+		self.assertEqual(credit_note.reload().outstanding_amount, -100)
+
+		# Only the credit note's 100 is available against the two invoices of 100.
+		pr = self.create_payment_reconciliation()
+		pr.get_unreconciled_entries()
+		self.assertEqual([(x.reference_name, x.amount) for x in pr.payments], [(credit_note.name, 100)])
+		self.assertCountEqual([x.invoice_number for x in pr.invoices], [invoice.name, other_invoice.name])
+
+	def test_credit_note_journal_is_kept_until_both_sides_are_unreconciled(self):
+		invoice, credit_note, journal = self.reconcile_credit_note()
+
+		# The credit note is still used by the journal, whose own row now holds the credit.
+		self.unreconcile(journal, invoice)
+		self.assertEqual(journal.reload().docstatus, 1)
+		self.assertEqual(credit_note.reload().outstanding_amount, 0)
+		pr = self.create_payment_reconciliation()
+		pr.get_unreconciled_entries()
+		self.assertEqual([(x.reference_name, x.amount) for x in pr.payments], [(journal.name, 100)])
+
+		self.unreconcile(journal, credit_note)
+		self.assertEqual(journal.reload().docstatus, 2)
+		self.assertEqual(credit_note.reload().outstanding_amount, -100)
+
+	def test_gain_loss_is_booked_for_allocation_made_after_unreconciling_another_invoice(self):
+		def usd_invoice():
+			invoice = self.create_sales_invoice(rate=100, do_not_save=True, do_not_submit=True)
+			invoice.customer = self.customer_usd
+			invoice.currency = "USD"
+			invoice.conversion_rate = 80
+			invoice.debit_to = self.debtors_usd
+			return invoice.save().submit()
+
+		def allocate(invoice, amount):
+			pr = self.create_payment_reconciliation()
+			pr.party = self.customer_usd
+			pr.receivable_payable_account = self.debtors_usd
+			pr = self.allocate_as_client(pr, invoice, payment)
+			pr.allocation[0].allocated_amount = amount
+			# Gain on a USD received at 85 and invoiced at 80
+			pr.allocation[0].difference_amount = amount * 5
+			pr.reconcile()
+
+		def booked_gain(invoice):
+			return sum(
+				frappe.get_all(
+					"GL Entry",
+					{
+						"voucher_type": "Journal Entry",
+						"against_voucher": invoice.name,
+						"party": self.customer_usd,
+						"is_cancelled": 0,
+					},
+					pluck="debit",
+				)
+			)
+
+		invoice_1, invoice_2 = usd_invoice(), usd_invoice()
+		payment = create_payment_entry(
+			company=self.company,
+			payment_type="Receive",
+			party_type="Customer",
+			party=self.customer_usd,
+			paid_from=self.debtors_usd,
+			paid_to=self.bank,
+			paid_amount=200,
+		)
+		payment.source_exchange_rate = 85
+		payment.received_amount = 17000
+		payment.save().submit()
+
+		allocate(invoice_1, 100)
+		allocate(invoice_2, 40)
+		self.assertEqual((booked_gain(invoice_1), booked_gain(invoice_2)), (500, 200))
+
+		self.unreconcile(payment, invoice_1)
+		self.assertEqual((booked_gain(invoice_1), booked_gain(invoice_2)), (0, 200))
+
+		allocate(invoice_2, 60)
+		self.assertEqual((booked_gain(invoice_1), booked_gain(invoice_2)), (0, 500))
+		allocate(invoice_1, 100)
+		self.assertEqual((booked_gain(invoice_1), booked_gain(invoice_2)), (500, 500))
+
+	def test_advance_in_separate_account_cannot_be_allocated_beyond_its_balance(self):
+		frappe.db.set_value(
+			"Company",
+			self.company,
+			{
+				"book_advance_payments_in_separate_party_account": 1,
+				"default_advance_received_account": self.advance_receivable_account,
+			},
+		)
+		self.create_sales_invoice(rate=60, posting_date=add_days(nowdate(), -1))
+		self.create_sales_invoice(rate=500)
+		payment = self.create_payment_entry(amount=100).save().submit()
+
+		pr = self.create_payment_reconciliation()
+		pr.from_invoice_date = add_days(nowdate(), -1)
+		pr.default_advance_account = self.advance_receivable_account
+		pr.get_unreconciled_entries()
+		invoices = [x.as_dict() for x in pr.invoices]
+		payments = [x.as_dict() for x in pr.payments]
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+		self.assertEqual([(x.amount, x.allocated_amount) for x in pr.allocation], [(100, 60), (40, 40)])
+		posted = pr.as_json()
+
+		# Each row is within its own amount, but the payment is only 100.
+		for second_row in (100, 500):
+			with self.subTest(second_row=second_row):
+				pr = frappe.get_doc(frappe.parse_json(posted))
+				pr.allocation[1].amount = pr.allocation[1].allocated_amount = second_row
+				with self.assertRaisesRegex(frappe.ValidationError, "more than its unreconciled amount"):
+					pr.reconcile()
+
+		# Allocating exactly the balance is still allowed.
+		frappe.get_doc(frappe.parse_json(posted)).reconcile()
+		payment.reload()
+		self.assertEqual((payment.total_allocated_amount, payment.unallocated_amount), (100, 0))
+
+	def test_reconcile_validates_limits_before_querying(self):
+		invoice = self.create_sales_invoice(rate=600)
+		payment = self.create_payment_entry(amount=600).save().submit()
+		pr = self.allocate_as_client(self.create_payment_reconciliation(), invoice, payment)
+
+		# The limits go into the queries unescaped, so they must be integers by then.
+		pr.payment_limit = "1 OFFSET 0"
+		with self.assertRaisesRegex(frappe.ValidationError, "Payment Limit must be a non-negative integer"):
+			pr.reconcile()
+
+		pr.payment_limit = "1"
+		pr.reconcile()
+		self.assertEqual(invoice.reload().outstanding_amount, 0)
+
+	def test_reconcile_accepts_allocated_invoice_outside_invoice_limit(self):
+		invoice = self.create_sales_invoice(rate=600)
+		payment = self.create_payment_entry(amount=600).save().submit()
+		pr = self.create_payment_reconciliation()
+		pr.from_invoice_date = add_days(nowdate(), -1)
+		pr.invoice_limit = 1
+		pr = self.allocate_as_client(pr, invoice, payment)
+
+		# An older invoice takes the only slot in the list after the allocation was made.
+		older_invoice = self.create_sales_invoice(rate=600, posting_date=add_days(nowdate(), -1))
+		pr.reconcile()
+
+		self.assertEqual([x.invoice_number for x in pr.invoices], [older_invoice.name])
+		self.assertEqual(invoice.reload().outstanding_amount, 0)
+		self.assertEqual(older_invoice.reload().outstanding_amount, 600)
+
 
 def create_fiscal_year(company, year_start_date, year_end_date):
 	fy_docname = frappe.db.exists(

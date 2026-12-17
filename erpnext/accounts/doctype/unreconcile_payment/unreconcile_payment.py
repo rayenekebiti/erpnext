@@ -113,6 +113,25 @@ class UnreconcilePayment(Document):
 
 			frappe.db.set_value("Unreconcile Payment Entries", alloc.name, "unlinked", True)
 
+		self.cancel_unlinked_return_journal()
+
+	def cancel_unlinked_return_journal(self):
+		"""
+		Payment Reconciliation links a return to an invoice through a journal. Once both are unlinked,
+		its rows only offset each other and must not be offered as a payment and an invoice.
+		"""
+		if self.voucher_type != "Journal Entry":
+			return
+
+		journal = frappe.get_doc("Journal Entry", self.voucher_no)
+		if (
+			journal.docstatus == 1
+			and journal.is_system_generated
+			and journal.voucher_type in ("Credit Note", "Debit Note")
+			and not any(row.reference_name for row in journal.accounts)
+		):
+			journal.cancel()
+
 	def cancel_legacy_return_exchange_journal(self):
 		if self.voucher_type != "Journal Entry":
 			return

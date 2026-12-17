@@ -528,9 +528,11 @@ def reconcile_against_document(
 		frappe.flags.ignore_party_validation = True
 
 		reposting_rows = []
+		total_allocated = frappe._dict()
 		for entry in entries:
 			check_if_advance_entry_modified(entry)
 			validate_allocated_amount(entry)
+			validate_total_allocated_amount(entry, total_allocated)
 
 			dimensions_dict = _build_dimensions_dict_for_exc_gain_loss(entry, active_dimensions)
 
@@ -660,6 +662,25 @@ def validate_allocated_amount(args):
 		throw(_("Allocated amount cannot be negative"))
 	elif flt(args.get("allocated_amount"), precision) > flt(args.get("unadjusted_amount"), precision):
 		throw(_("Allocated amount cannot be greater than unadjusted amount"))
+
+
+def validate_total_allocated_amount(args, total_allocated):
+	"""
+	Rows of the same payment share one balance, so check their running total against it
+	"""
+	row = args.get("voucher_detail_no") or ""
+	total_allocated[row] = flt(total_allocated.get(row)) + flt(args.get("allocated_amount"))
+
+	precision = args.get("precision") or frappe.get_precision("Payment Entry", "unallocated_amount")
+	if flt(total_allocated[row] - flt(args.get("unreconciled_amount")), precision) > 0:
+		throw(
+			_("{0} {1} is allocated for {2}, more than its unreconciled amount {3}").format(
+				_(args.voucher_type),
+				args.voucher_no,
+				flt(total_allocated[row], precision),
+				flt(args.get("unreconciled_amount"), precision),
+			)
+		)
 
 
 def update_reference_in_journal_entry(d, journal_entry, do_not_save=False):
