@@ -3231,6 +3231,20 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 					stale_pr.reconcile()
 				self.assertEqual(invoice.reload().outstanding_amount, 400)
 
+	def test_reconcile_validates_limits_before_querying(self):
+		invoice = self.create_sales_invoice(rate=600)
+		payment = self.create_payment_entry(amount=600).save().submit()
+		pr = self.allocate_as_client(self.create_payment_reconciliation(), invoice, payment)
+
+		# The limits go into the queries unescaped, so they must be integers by then.
+		pr.payment_limit = "1 OFFSET 0"
+		with self.assertRaisesRegex(frappe.ValidationError, "Payment Limit must be a non-negative integer"):
+			pr.reconcile()
+
+		pr.payment_limit = "1"
+		pr.reconcile()
+		self.assertEqual(invoice.reload().outstanding_amount, 0)
+
 	def test_reconcile_accepts_allocated_invoice_outside_invoice_limit(self):
 		invoice = self.create_sales_invoice(rate=600)
 		payment = self.create_payment_entry(amount=600).save().submit()

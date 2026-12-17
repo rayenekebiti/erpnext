@@ -617,6 +617,7 @@ class PaymentReconciliation(Document):
 				return
 
 		# The posted invoices may be stale. Validate against their current outstanding instead.
+		self.validate_limits()
 		self.get_nonreconciled_payment_entries()
 		self.get_invoice_entries(
 			vouchers=[
