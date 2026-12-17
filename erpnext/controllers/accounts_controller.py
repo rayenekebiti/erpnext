@@ -3,7 +3,7 @@
 
 
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -2162,11 +2162,9 @@ class AccountsController(TransactionBase):
 
 			if self.get("doctype") == "Payment Entry":
 				# For Payment Entry, exchange_gain_loss field in the `references` table is the trigger for journal creation
-				gain_loss_to_book = [x for x in self.references if x.exchange_gain_loss != 0]
-				booked = []
+				gain_loss_to_book = [x for x in self.references if x.exchange_gain_loss]
+				booked = Counter()
 				if gain_loss_to_book:
-					[x.reference_doctype for x in gain_loss_to_book]
-					[x.reference_name for x in gain_loss_to_book]
 					je = qb.DocType("Journal Entry")
 					jea = qb.DocType("Journal Entry Account")
 					parents = (
@@ -2180,13 +2178,12 @@ class AccountsController(TransactionBase):
 						.run()
 					)
 
-					booked = []
 					if parents:
-						booked = (
+						booked = Counter(
 							qb.from_(je)
 							.inner_join(jea)
 							.on(je.name == jea.parent)
-							.select(jea.reference_type, jea.reference_name, jea.reference_detail_no)
+							.select(jea.reference_type, jea.reference_name)
 							.where(
 								(je.docstatus == 1)
 								& (je.name.isin(parents))
@@ -2196,10 +2193,12 @@ class AccountsController(TransactionBase):
 						)
 
 				for d in gain_loss_to_book:
-					# Filter out References for which Gain/Loss is already booked
-					if d.exchange_gain_loss and (
-						(d.reference_doctype, d.reference_name, str(d.idx)) not in booked
-					):
+					# Filter out References for which Gain/Loss is already booked. Match them by count, as
+					# row numbers are reused once a reference is unlinked. New references are always last.
+					reference = (d.reference_doctype, d.reference_name)
+					if booked[reference]:
+						booked[reference] -= 1
+					else:
 						if self.book_advance_payments_in_separate_party_account:
 							party_account = d.account
 						else:

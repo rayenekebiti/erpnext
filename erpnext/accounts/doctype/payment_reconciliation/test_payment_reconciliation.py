@@ -3231,6 +3231,71 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 					stale_pr.reconcile()
 				self.assertEqual(invoice.reload().outstanding_amount, 400)
 
+	def test_gain_loss_is_booked_for_allocation_made_after_unreconciling_another_invoice(self):
+		def usd_invoice():
+			invoice = self.create_sales_invoice(rate=100, do_not_save=True, do_not_submit=True)
+			invoice.customer = self.customer_usd
+			invoice.currency = "USD"
+			invoice.conversion_rate = 80
+			invoice.debit_to = self.debtors_usd
+			return invoice.save().submit()
+
+		def allocate(invoice, amount):
+			pr = self.create_payment_reconciliation()
+			pr.party = self.customer_usd
+			pr.receivable_payable_account = self.debtors_usd
+			pr = self.allocate_as_client(pr, invoice, payment)
+			pr.allocation[0].allocated_amount = amount
+			# Gain on a USD received at 85 and invoiced at 80
+			pr.allocation[0].difference_amount = amount * 5
+			pr.reconcile()
+
+		def booked_gain(invoice):
+			return sum(
+				frappe.get_all(
+					"GL Entry",
+					{
+						"voucher_type": "Journal Entry",
+						"against_voucher": invoice.name,
+						"party": self.customer_usd,
+						"is_cancelled": 0,
+					},
+					pluck="debit",
+				)
+			)
+
+		invoice_1, invoice_2 = usd_invoice(), usd_invoice()
+		payment = create_payment_entry(
+			company=self.company,
+			payment_type="Receive",
+			party_type="Customer",
+			party=self.customer_usd,
+			paid_from=self.debtors_usd,
+			paid_to=self.bank,
+			paid_amount=200,
+		)
+		payment.source_exchange_rate = 85
+		payment.received_amount = 17000
+		payment.save().submit()
+
+		allocate(invoice_1, 100)
+		allocate(invoice_2, 40)
+		self.assertEqual((booked_gain(invoice_1), booked_gain(invoice_2)), (500, 200))
+
+		unreconcile = frappe.new_doc("Unreconcile Payment")
+		unreconcile.update(
+			{"company": self.company, "voucher_type": payment.doctype, "voucher_no": payment.name}
+		)
+		unreconcile.add_references()
+		unreconcile.allocations = [x for x in unreconcile.allocations if x.reference_name == invoice_1.name]
+		unreconcile.save().submit()
+		self.assertEqual((booked_gain(invoice_1), booked_gain(invoice_2)), (0, 200))
+
+		allocate(invoice_2, 60)
+		self.assertEqual((booked_gain(invoice_1), booked_gain(invoice_2)), (0, 500))
+		allocate(invoice_1, 100)
+		self.assertEqual((booked_gain(invoice_1), booked_gain(invoice_2)), (500, 500))
+
 	def test_advance_in_separate_account_cannot_be_allocated_beyond_its_balance(self):
 		frappe.db.set_value(
 			"Company",
