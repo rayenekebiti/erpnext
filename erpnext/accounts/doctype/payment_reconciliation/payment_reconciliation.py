@@ -616,6 +616,14 @@ class PaymentReconciliation(Document):
 				)
 				return
 
+		# The posted invoices may be stale. Validate against their current outstanding instead.
+		self.get_nonreconciled_payment_entries()
+		self.get_invoice_entries(
+			vouchers=[
+				frappe._dict(voucher_type=x.invoice_type, voucher_no=x.invoice_number)
+				for x in self.get("allocation")
+			]
+		)
 		self.validate_allocation()
 		self.reconcile_allocations()
 		msgprint(_("Successfully Reconciled"))
