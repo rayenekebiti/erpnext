@@ -3231,6 +3231,61 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 					stale_pr.reconcile()
 				self.assertEqual(invoice.reload().outstanding_amount, 400)
 
+	def reconcile_credit_note(self):
+		"""Reconcile a credit note and return it with its invoice and the journal linking them."""
+		invoice = self.create_sales_invoice(rate=100)
+		credit_note = self.create_sales_invoice(qty=-1, rate=100, do_not_save=True, do_not_submit=True)
+		credit_note.is_return = 1
+		credit_note.save().submit()
+		self.allocate_as_client(self.create_payment_reconciliation(), invoice, credit_note).reconcile()
+		self.assertEqual(invoice.reload().outstanding_amount, 0)
+		journal = frappe.db.get_value(
+			"Journal Entry Account", {"reference_name": credit_note.name, "docstatus": 1}, "parent"
+		)
+		return invoice, credit_note, frappe.get_doc("Journal Entry", journal)
+
+	def unreconcile(self, voucher, *references):
+		unreconcile = frappe.new_doc("Unreconcile Payment")
+		unreconcile.update(
+			{"company": self.company, "voucher_type": voucher.doctype, "voucher_no": voucher.name}
+		)
+		unreconcile.add_references()
+		unreconcile.allocations = [
+			x for x in unreconcile.allocations if x.reference_name in [ref.name for ref in references]
+		]
+		self.assertEqual(len(unreconcile.allocations), len(references))
+		unreconcile.save().submit()
+
+	def test_unreconciled_credit_note_is_the_only_payment_left(self):
+		invoice, credit_note, journal = self.reconcile_credit_note()
+		other_invoice = self.create_sales_invoice(rate=100)
+
+		self.unreconcile(journal, invoice, credit_note)
+		self.assertEqual(journal.reload().docstatus, 2)
+		self.assertEqual(invoice.reload().outstanding_amount, 100)
+		self.assertEqual(credit_note.reload().outstanding_amount, -100)
+
+		# Only the credit note's 100 is available against the two invoices of 100.
+		pr = self.create_payment_reconciliation()
+		pr.get_unreconciled_entries()
+		self.assertEqual([(x.reference_name, x.amount) for x in pr.payments], [(credit_note.name, 100)])
+		self.assertCountEqual([x.invoice_number for x in pr.invoices], [invoice.name, other_invoice.name])
+
+	def test_credit_note_journal_is_kept_until_both_sides_are_unreconciled(self):
+		invoice, credit_note, journal = self.reconcile_credit_note()
+
+		# The credit note is still used by the journal, whose own row now holds the credit.
+		self.unreconcile(journal, invoice)
+		self.assertEqual(journal.reload().docstatus, 1)
+		self.assertEqual(credit_note.reload().outstanding_amount, 0)
+		pr = self.create_payment_reconciliation()
+		pr.get_unreconciled_entries()
+		self.assertEqual([(x.reference_name, x.amount) for x in pr.payments], [(journal.name, 100)])
+
+		self.unreconcile(journal, credit_note)
+		self.assertEqual(journal.reload().docstatus, 2)
+		self.assertEqual(credit_note.reload().outstanding_amount, -100)
+
 	def test_gain_loss_is_booked_for_allocation_made_after_unreconciling_another_invoice(self):
 		def usd_invoice():
 			invoice = self.create_sales_invoice(rate=100, do_not_save=True, do_not_submit=True)
@@ -3282,13 +3337,7 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 		allocate(invoice_2, 40)
 		self.assertEqual((booked_gain(invoice_1), booked_gain(invoice_2)), (500, 200))
 
-		unreconcile = frappe.new_doc("Unreconcile Payment")
-		unreconcile.update(
-			{"company": self.company, "voucher_type": payment.doctype, "voucher_no": payment.name}
-		)
-		unreconcile.add_references()
-		unreconcile.allocations = [x for x in unreconcile.allocations if x.reference_name == invoice_1.name]
-		unreconcile.save().submit()
+		self.unreconcile(payment, invoice_1)
 		self.assertEqual((booked_gain(invoice_1), booked_gain(invoice_2)), (0, 200))
 
 		allocate(invoice_2, 60)
