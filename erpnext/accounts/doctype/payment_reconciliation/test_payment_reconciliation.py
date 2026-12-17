@@ -3231,6 +3231,42 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 					stale_pr.reconcile()
 				self.assertEqual(invoice.reload().outstanding_amount, 400)
 
+	def test_advance_in_separate_account_cannot_be_allocated_beyond_its_balance(self):
+		frappe.db.set_value(
+			"Company",
+			self.company,
+			{
+				"book_advance_payments_in_separate_party_account": 1,
+				"default_advance_received_account": self.advance_receivable_account,
+			},
+		)
+		self.create_sales_invoice(rate=60, posting_date=add_days(nowdate(), -1))
+		self.create_sales_invoice(rate=500)
+		payment = self.create_payment_entry(amount=100).save().submit()
+
+		pr = self.create_payment_reconciliation()
+		pr.from_invoice_date = add_days(nowdate(), -1)
+		pr.default_advance_account = self.advance_receivable_account
+		pr.get_unreconciled_entries()
+		invoices = [x.as_dict() for x in pr.invoices]
+		payments = [x.as_dict() for x in pr.payments]
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+		self.assertEqual([(x.amount, x.allocated_amount) for x in pr.allocation], [(100, 60), (40, 40)])
+		posted = pr.as_json()
+
+		# Each row is within its own amount, but the payment is only 100.
+		for second_row in (100, 500):
+			with self.subTest(second_row=second_row):
+				pr = frappe.get_doc(frappe.parse_json(posted))
+				pr.allocation[1].amount = pr.allocation[1].allocated_amount = second_row
+				with self.assertRaisesRegex(frappe.ValidationError, "more than its unreconciled amount"):
+					pr.reconcile()
+
+		# Allocating exactly the balance is still allowed.
+		frappe.get_doc(frappe.parse_json(posted)).reconcile()
+		payment.reload()
+		self.assertEqual((payment.total_allocated_amount, payment.unallocated_amount), (100, 0))
+
 	def test_reconcile_validates_limits_before_querying(self):
 		invoice = self.create_sales_invoice(rate=600)
 		payment = self.create_payment_entry(amount=600).save().submit()
